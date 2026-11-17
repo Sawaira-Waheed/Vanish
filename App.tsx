@@ -1,4 +1,4 @@
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {
   FlatList,
   SafeAreaView,
@@ -9,29 +9,29 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import NetInfo from '@react-native-community/netinfo';
 
-type Status = 'queued' | 'sent';
+// Emulator: 10.0.2.2 reaches your laptop. Phone: use your laptop's IP.
+const RELAY_URL = 'wss://vanish-relay-sawaira.bonto.page/ws';
+const PROTOCOL = 1;
+const LIFETIME_MS = 30000;
+const TICK_MS = 500;
+const PING_EVERY_MS = 15000;
+const PONG_TIMEOUT_MS = 30000;
+const BACKOFF_MS = [1000, 2000, 4000, 8000];
+
+const makeId = () =>
+  `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+const DEVICE_ID = makeId();
 
 type Message = {
   id: string;
   sender: string;
   text: string;
-  expiresAt: number; // Time (ms) when this message must disappear
-  status: Status; // 'queued' = waiting for a connection, 'sent' = delivered
+  expiresAt: number; // phone clock time (ms) when the message is removed
+  status: 'queued' | 'sent';
 };
 
-const LIFETIME_MS = 30000; // Every message lives 30 seconds
-const TICK_MS = 500; // How often the screen checks for expired messages
-
-// A panel with a glossy highlight across its top half
-function GlassPanel({
-  style,
-  children,
-}: {
-  style?: object;
-  children: React.ReactNode;
-}) {
+function GlassPanel({style, children}: {style?: object; children: React.ReactNode}) {
   return (
     <View style={[styles.panel, style]}>
       <View style={styles.gloss} pointerEvents="none" />
@@ -73,82 +73,216 @@ function JoinScreen({onJoin}: {onJoin: (name: string) => void}) {
   );
 }
 
-function ChatScreen({
-  userName,
-  isOnline,
-}: {
-  userName: string;
-  isOnline: boolean;
-}) {
-  const [messages, setMessages] = useState<Message[]>(() => {
-    const t = Date.now();
-    return [
-      {id: '1', sender: 'Ali', text: 'Hi everyone!', expiresAt: t + LIFETIME_MS, status: 'sent'},
-      {id: '2', sender: 'Sara', text: 'Can you see this message?', expiresAt: t + LIFETIME_MS, status: 'sent'},
-    ];
-  });
+function ChatScreen({userName}: {userName: string}) {
+  const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState('');
   const [now, setNow] = useState(Date.now());
+  const [connected, setConnected] = useState(false);
+  const [notice, setNotice] = useState('');
 
-  // Every half second: update the clock and remove expired messages.
-  // This runs even while offline, so queued messages expire on time.
+  const socketRef = useRef<WebSocket | null>(null);
+  const joinedRef = useRef(false);
+  const offsetRef = useRef(0); // relay clock minus phone clock
+  const seenRef = useRef<Set<string>>(new Set());
+  const queueRef = useRef<Message[]>([]);
+  const lastPongRef = useRef(0);
+  const retryRef = useRef(0);
+  const stoppedRef = useRef(false);
+
+  const rawSend = (obj: object): boolean => {
+    const ws = socketRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj));
+      return true;
+    }
+    return false;
+  };
+
+  const removeMessage = (id: string) => {
+    setMessages(prev => prev.filter(m => m.id !== id));
+    queueRef.current = queueRef.current.filter(m => m.id !== id);
+  };
+
+  const onRelayMessage = (msg: any) => {
+    const expiresAt = msg.expires_at - offsetRef.current;
+
+    if (seenRef.current.has(msg.id)) {
+      // Our own message echoed back: keep it, take the relay's expiry
+      setMessages(prev =>
+        prev.map(m => (m.id === msg.id ? {...m, expiresAt} : m)),
+      );
+      return;
+    }
+
+    seenRef.current.add(msg.id);
+    if (expiresAt <= Date.now()) {
+      return;
+    }
+    setMessages(prev => [
+      ...prev,
+      {id: msg.id, sender: msg.sender, text: msg.text, expiresAt, status: 'sent'},
+    ]);
+  };
+
+  const flushQueue = () => {
+    const current = Date.now();
+    const remaining: Message[] = [];
+    const sentIds = new Set<string>();
+
+    for (const m of queueRef.current) {
+      if (m.expiresAt <= current) {
+        continue; // waited too long: dropped, never sent
+      }
+      if (rawSend({type: 'message', id: m.id, sender: m.sender, text: m.text})) {
+        sentIds.add(m.id);
+      } else {
+        remaining.push(m);
+      }
+    }
+
+    queueRef.current = remaining;
+    if (sentIds.size > 0) {
+      setMessages(prev =>
+        prev.map(m => (sentIds.has(m.id) ? {...m, status: 'sent'} : m)),
+      );
+    }
+  };
+
+  const handle = (msg: any) => {
+    switch (msg.type) {
+      case 'welcome':
+        offsetRef.current = msg.server_time - Date.now();
+        joinedRef.current = true;
+        lastPongRef.current = Date.now();
+        setConnected(true);
+        setNotice('');
+        flushQueue();
+        break;
+      case 'pong':
+        lastPongRef.current = Date.now();
+        break;
+      case 'message':
+        onRelayMessage(msg);
+        break;
+      case 'expired':
+        removeMessage(msg.id);
+        break;
+      case 'error':
+        setNotice(`Relay error: ${msg.message}`);
+        break;
+    }
+  };
+
+  const connect = () => {
+    if (stoppedRef.current) {
+      return;
+    }
+    const ws = new WebSocket(RELAY_URL);
+    socketRef.current = ws;
+
+    ws.onopen = () => {
+      retryRef.current = 0;
+      ws.send(
+        JSON.stringify({
+          type: 'join',
+          protocol: PROTOCOL,
+          device_id: DEVICE_ID,
+          name: userName,
+        }),
+      );
+    };
+
+    ws.onmessage = event => {
+      try {
+        handle(JSON.parse(String(event.data)));
+      } catch {
+        // ignore anything that is not valid JSON
+      }
+    };
+
+    ws.onerror = () => {
+      setNotice('Cannot reach relay');
+    };
+
+    ws.onclose = () => {
+      joinedRef.current = false;
+      setConnected(false);
+      if (stoppedRef.current) {
+        return;
+      }
+      const delay = BACKOFF_MS[Math.min(retryRef.current, BACKOFF_MS.length - 1)];
+      retryRef.current += 1;
+      setNotice(`Offline. Reconnecting in ${delay / 1000}s...`);
+      setTimeout(connect, delay);
+    };
+  };
+
   useEffect(() => {
-    const timer = setInterval(() => {
+    stoppedRef.current = false;
+    connect();
+
+    const tick = setInterval(() => {
       const current = Date.now();
       setNow(current);
       setMessages(prev => {
         const kept = prev.filter(m => m.expiresAt > current);
         return kept.length === prev.length ? prev : kept;
       });
+      queueRef.current = queueRef.current.filter(m => m.expiresAt > current);
     }, TICK_MS);
 
-    return () => clearInterval(timer);
-  }, []);
-
-  // When the connection returns, send everything waiting in the queue.
-  // Expired messages are dropped, never sent.
-  useEffect(() => {
-    if (!isOnline) {
-      return;
-    }
-    const current = Date.now();
-    setMessages(prev => {
-      const hasQueued = prev.some(m => m.status === 'queued');
-      if (!hasQueued) {
-        return prev;
+    const beat = setInterval(() => {
+      if (!joinedRef.current) {
+        return;
       }
-      return prev
-        .filter(m => m.expiresAt > current)
-        .map(m => (m.status === 'queued' ? {...m, status: 'sent'} : m));
-    });
-  }, [isOnline]);
+      if (Date.now() - lastPongRef.current > PONG_TIMEOUT_MS) {
+        socketRef.current?.close();
+        return;
+      }
+      rawSend({type: 'ping'});
+    }, PING_EVERY_MS);
+
+    return () => {
+      stoppedRef.current = true;
+      clearInterval(tick);
+      clearInterval(beat);
+      socketRef.current?.close();
+    };
+  }, []);
 
   const handleSend = () => {
     const text = draft.trim();
     if (text.length === 0) {
       return;
     }
-    const sentAt = Date.now();
-    const newMessage: Message = {
-      id: `${sentAt}-${Math.random()}`,
+    const id = makeId();
+    const sentNow = joinedRef.current && rawSend({type: 'message', id, sender: userName, text});
+
+    const msg: Message = {
+      id,
       sender: userName,
       text,
-      expiresAt: sentAt + LIFETIME_MS, // Clock starts when written, not when sent
-      status: isOnline ? 'sent' : 'queued',
+      expiresAt: Date.now() + LIFETIME_MS,
+      status: sentNow ? 'sent' : 'queued',
     };
-    setMessages(prev => [...prev, newMessage]);
+
+    seenRef.current.add(id);
+    if (!sentNow) {
+      queueRef.current.push(msg);
+    }
+    setMessages(prev => [...prev, msg]);
     setDraft('');
   };
+
+  const statusLine = connected ? 'Connected to relay' : notice || 'Connecting...';
 
   return (
     <View style={styles.chatContainer}>
       <GlassPanel style={styles.headerPanel}>
         <Text style={styles.header}>CS CHAT ROOM</Text>
         <View style={styles.statusRow}>
-          <View style={[styles.dot, isOnline ? styles.dotOnline : styles.dotOffline]} />
-          <Text style={styles.statusText}>
-            {isOnline ? 'Online' : 'Offline: messages will queue'}
-          </Text>
+          <View style={[styles.dot, connected ? styles.dotOnline : styles.dotOffline]} />
+          <Text style={styles.statusText}>{statusLine}</Text>
         </View>
       </GlassPanel>
 
@@ -157,10 +291,7 @@ function ChatScreen({
         keyExtractor={item => item.id}
         contentContainerStyle={styles.listContent}
         renderItem={({item}) => {
-          const secondsLeft = Math.max(
-            0,
-            Math.ceil((item.expiresAt - now) / 1000),
-          );
+          const secondsLeft = Math.max(0, Math.ceil((item.expiresAt - now) / 1000));
           const isMine = item.sender === userName;
           return (
             <GlassPanel
@@ -196,15 +327,6 @@ function ChatScreen({
 
 export default function App() {
   const [userName, setUserName] = useState<string | null>(null);
-  const [isOnline, setIsOnline] = useState(true);
-
-  // Watch the connection. Airplane mode or no Wi-Fi will flip this to false.
-  useEffect(() => {
-    const unsubscribe = NetInfo.addEventListener(state => {
-      setIsOnline(state.isConnected === true && state.isInternetReachable !== false);
-    });
-    return unsubscribe;
-  }, []);
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -215,34 +337,17 @@ export default function App() {
       {userName === null ? (
         <JoinScreen onJoin={setUserName} />
       ) : (
-        <ChatScreen userName={userName} isOnline={isOnline} />
+        <ChatScreen userName={userName} />
       )}
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  safe: {
-    flex: 1,
-    backgroundColor: '#000000',
-    overflow: 'hidden',
-  },
-  glow: {
-    position: 'absolute',
-    width: 300,
-    height: 300,
-    borderRadius: 150,
-  },
-  glowTop: {
-    top: -120,
-    left: -100,
-    backgroundColor: 'rgba(255,255,255,0.05)',
-  },
-  glowBottom: {
-    bottom: -140,
-    right: -110,
-    backgroundColor: 'rgba(120,120,255,0.08)',
-  },
+  safe: {flex: 1, backgroundColor: '#000000', overflow: 'hidden'},
+  glow: {position: 'absolute', width: 300, height: 300, borderRadius: 150},
+  glowTop: {top: -120, left: -100, backgroundColor: 'rgba(255,255,255,0.05)'},
+  glowBottom: {bottom: -140, right: -110, backgroundColor: 'rgba(120,120,255,0.08)'},
   panel: {
     backgroundColor: 'rgba(255,255,255,0.06)',
     borderWidth: 1,
@@ -259,14 +364,8 @@ const styles = StyleSheet.create({
     height: '45%',
     backgroundColor: 'rgba(255,255,255,0.07)',
   },
-  center: {
-    flex: 1,
-    justifyContent: 'center',
-    padding: 24,
-  },
-  joinPanel: {
-    padding: 26,
-  },
+  center: {flex: 1, justifyContent: 'center', padding: 24},
+  joinPanel: {padding: 26},
   brand: {
     fontSize: 34,
     fontWeight: '800',
@@ -275,11 +374,7 @@ const styles = StyleSheet.create({
     letterSpacing: 6,
     marginBottom: 10,
   },
-  subtitle: {
-    fontSize: 15,
-    color: '#9ca3af',
-    marginBottom: 14,
-  },
+  subtitle: {fontSize: 15, color: '#9ca3af', marginBottom: 14},
   input: {
     backgroundColor: 'rgba(0,0,0,0.55)',
     borderWidth: 1,
@@ -297,96 +392,26 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     alignItems: 'center',
   },
-  buttonText: {
-    color: '#000000',
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  chatContainer: {
-    flex: 1,
-    padding: 16,
-  },
-  headerPanel: {
-    marginBottom: 14,
-    alignItems: 'center',
-    paddingVertical: 14,
-  },
-  header: {
-    fontSize: 18,
-    fontWeight: '800',
-    color: '#ffffff',
-    letterSpacing: 4,
-  },
-  statusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 6,
-  },
-  dot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    marginRight: 6,
-  },
-  dotOnline: {
-    backgroundColor: '#22c55e',
-  },
-  dotOffline: {
-    backgroundColor: '#f59e0b',
-  },
-  statusText: {
-    fontSize: 12,
-    color: '#9ca3af',
-  },
-  listContent: {
-    paddingBottom: 12,
-  },
-  bubble: {
-    maxWidth: '80%',
-    marginBottom: 10,
-    padding: 12,
-    borderRadius: 18,
-  },
-  myBubble: {
-    alignSelf: 'flex-end',
-    backgroundColor: 'rgba(255,255,255,0.14)',
-  },
-  otherBubble: {
-    alignSelf: 'flex-start',
-  },
-  bubbleTop: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 4,
-  },
-  sender: {
-    fontSize: 12,
-    color: '#9ca3af',
-  },
-  timer: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#fbbf24',
-    marginLeft: 12,
-  },
-  messageText: {
-    fontSize: 16,
-    color: '#ffffff',
-  },
-  queuedText: {
-    fontSize: 11,
-    color: '#f59e0b',
-    marginTop: 6,
-  },
-  inputRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  messageInput: {
-    flex: 1,
-    marginBottom: 0,
-    marginRight: 8,
-  },
+  buttonText: {color: '#000000', fontSize: 16, fontWeight: '700'},
+  chatContainer: {flex: 1, padding: 16},
+  headerPanel: {marginBottom: 14, alignItems: 'center', paddingVertical: 14},
+  header: {fontSize: 18, fontWeight: '800', color: '#ffffff', letterSpacing: 4},
+  statusRow: {flexDirection: 'row', alignItems: 'center', marginTop: 6},
+  dot: {width: 8, height: 8, borderRadius: 4, marginRight: 6},
+  dotOnline: {backgroundColor: '#22c55e'},
+  dotOffline: {backgroundColor: '#f59e0b'},
+  statusText: {fontSize: 12, color: '#9ca3af'},
+  listContent: {paddingBottom: 12},
+  bubble: {maxWidth: '80%', marginBottom: 10, padding: 12, borderRadius: 18},
+  myBubble: {alignSelf: 'flex-end', backgroundColor: 'rgba(255,255,255,0.14)'},
+  otherBubble: {alignSelf: 'flex-start'},
+  bubbleTop: {flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4},
+  sender: {fontSize: 12, color: '#9ca3af'},
+  timer: {fontSize: 12, fontWeight: '700', color: '#fbbf24', marginLeft: 12},
+  messageText: {fontSize: 16, color: '#ffffff'},
+  queuedText: {fontSize: 11, color: '#f59e0b', marginTop: 6},
+  inputRow: {flexDirection: 'row', alignItems: 'center'},
+  messageInput: {flex: 1, marginBottom: 0, marginRight: 8},
   sendButton: {
     backgroundColor: '#ffffff',
     paddingVertical: 12,

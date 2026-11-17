@@ -1,0 +1,13 @@
+{
+  "name": "vanish-relay",
+  "version": "1.0.0",
+  "description": "Vanish class relay",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "ws": "^8.23.0"
+  }
+}
