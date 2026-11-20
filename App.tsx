@@ -10,7 +10,8 @@ import {
   View,
 } from 'react-native';
 
-// Emulator: 10.0.2.2 reaches your laptop. Phone: use your laptop's IP.
+// Class relay. For a relay on your own laptop use ws://10.0.2.2:8080/ws (emulator)
+// or ws://<your-laptop-ip>:8080/ws (phone on the same Wi-Fi).
 const RELAY_URL = 'wss://vanish-relay-sawaira.bonto.page/ws';
 const PROTOCOL = 1;
 const LIFETIME_MS = 30000;
@@ -18,6 +19,7 @@ const TICK_MS = 500;
 const PING_EVERY_MS = 15000;
 const PONG_TIMEOUT_MS = 30000;
 const BACKOFF_MS = [1000, 2000, 4000, 8000];
+const MAX_CHIPS = 8; // how many names to show before "+N more"
 
 const makeId = () =>
   `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -79,6 +81,7 @@ function ChatScreen({userName}: {userName: string}) {
   const [now, setNow] = useState(Date.now());
   const [connected, setConnected] = useState(false);
   const [notice, setNotice] = useState('');
+  const [members, setMembers] = useState<string[]>([]); // who is online
 
   const socketRef = useRef<WebSocket | null>(null);
   const joinedRef = useRef(false);
@@ -161,6 +164,14 @@ function ChatScreen({userName}: {userName: string}) {
       case 'pong':
         lastPongRef.current = Date.now();
         break;
+      case 'presence':
+        // The relay tells everyone who is online whenever someone joins or leaves
+        setMembers(
+          Array.isArray(msg.members)
+            ? msg.members.filter((m: any) => typeof m === 'string')
+            : [],
+        );
+        break;
       case 'message':
         onRelayMessage(msg);
         break;
@@ -207,6 +218,7 @@ function ChatScreen({userName}: {userName: string}) {
     ws.onclose = () => {
       joinedRef.current = false;
       setConnected(false);
+      setMembers([]); // the list is out of date once we are disconnected
       if (stoppedRef.current) {
         return;
       }
@@ -275,6 +287,9 @@ function ChatScreen({userName}: {userName: string}) {
   };
 
   const statusLine = connected ? 'Connected to relay' : notice || 'Connecting...';
+  const meIndex = members.indexOf(userName); // mark only our own chip as "you"
+  const shownMembers = members.slice(0, MAX_CHIPS);
+  const extra = members.length - shownMembers.length;
 
   return (
     <View style={styles.chatContainer}>
@@ -284,6 +299,25 @@ function ChatScreen({userName}: {userName: string}) {
           <View style={[styles.dot, connected ? styles.dotOnline : styles.dotOffline]} />
           <Text style={styles.statusText}>{statusLine}</Text>
         </View>
+
+        {connected && (
+          <View style={styles.presenceWrap}>
+            <Text style={styles.onlineCount}>{members.length} online</Text>
+            <View style={styles.chips}>
+              {shownMembers.map((m, i) => (
+                <View
+                  key={`${m}-${i}`}
+                  style={[styles.chip, i === meIndex && styles.chipMe]}>
+                  <View style={styles.chipDot} />
+                  <Text style={styles.chipText}>
+                    {i === meIndex ? `${m} (you)` : m}
+                  </Text>
+                </View>
+              ))}
+              {extra > 0 && <Text style={styles.moreText}>+{extra} more</Text>}
+            </View>
+          </View>
+        )}
       </GlassPanel>
 
       <FlatList
@@ -401,6 +435,38 @@ const styles = StyleSheet.create({
   dotOnline: {backgroundColor: '#22c55e'},
   dotOffline: {backgroundColor: '#f59e0b'},
   statusText: {fontSize: 12, color: '#9ca3af'},
+  presenceWrap: {marginTop: 10, alignItems: 'center'},
+  onlineCount: {fontSize: 13, fontWeight: '700', color: '#22c55e'},
+  chips: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    marginTop: 6,
+  },
+  chip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.16)',
+    borderRadius: 14,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    margin: 3,
+  },
+  chipMe: {
+    backgroundColor: 'rgba(34,197,94,0.18)',
+    borderColor: 'rgba(34,197,94,0.5)',
+  },
+  chipDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: '#22c55e',
+    marginRight: 6,
+  },
+  chipText: {fontSize: 12, color: '#ffffff'},
+  moreText: {fontSize: 12, color: '#9ca3af', alignSelf: 'center', marginLeft: 6},
   listContent: {paddingBottom: 12},
   bubble: {maxWidth: '80%', marginBottom: 10, padding: 12, borderRadius: 18},
   myBubble: {alignSelf: 'flex-end', backgroundColor: 'rgba(255,255,255,0.14)'},
