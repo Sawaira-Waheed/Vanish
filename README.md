@@ -1,97 +1,167 @@
-This is a new [**React Native**](https://reactnative.dev) project, bootstrapped using [`@react-native-community/cli`](https://github.com/react-native-community/cli).
+# Vanish: Disappearing Class Chat
 
-# Getting Started
+Vanish is a mobile chat app for the class network. Every message disappears
+30 seconds after the relay receives it, on every phone that got it. All apps
+connect to one shared relay, so the whole class talks in one room
+("CS CHAT ROOM").
 
-> **Note**: Make sure you have completed the [Set Up Your Environment](https://reactnative.dev/docs/set-up-your-environment) guide before proceeding.
+Author: Sawaira Waheed
 
-## Step 1: Start Metro
+## Platform
 
-First, you will need to run **Metro**, the JavaScript build tool for React Native.
+- **Framework:** React Native (TypeScript). The exact version is in `package.json`.
+- **Target:** Android. Tested on a physical Android phone. iOS was not built or tested.
+- **Development machine:** Windows, using Visual Studio Code and Android Studio.
 
-To start the Metro dev server, run the following command from the root of your React Native project:
+## Relay address
 
-```sh
-# Using npm
-npm start
+| | |
+|---|---|
+| **Relay URL** | `wss://vanish-relay-sawaira.bonto.page/ws` |
+| **Protocol** | Vanish Relay Protocol v1 (`"protocol": 1`) |
+| **Protocol document** | [`PROTOCOL.md`](https://github.com/Sawaira-Waheed/vanish-relay/blob/main/PROTOCOL.md) |
+| **Relay source code** | https://github.com/Sawaira-Waheed/vanish-relay |
 
-# OR using Yarn
-yarn start
+The relay is a small Node.js WebSocket server hosted on Bonto's free tier. It
+sleeps when idle, so the first connection after a pause can take up to a
+minute. The relay keeps messages in memory only and deletes each one 30 seconds
+after it is sent.
+
+To connect to a different relay, change this line near the top of `App.tsx` and
+rebuild:
+
+```tsx
+const RELAY_URL = 'wss://vanish-relay-sawaira.bonto.page/ws';
 ```
 
-## Step 2: Build and run your app
+## How to build and run
 
-With Metro running, open a new terminal window/pane from the root of your React Native project, and use one of the following commands to build and run your Android or iOS app:
+### Requirements
 
-### Android
+- Node.js (LTS)
+- JDK 17
+- Android Studio with the Android SDK and an emulator, or an Android phone with
+  USB debugging turned on
+- The `ANDROID_HOME` environment variable set to your Android SDK folder
 
-```sh
-# Using npm
-npm run android
+### Steps
 
-# OR using Yarn
-yarn android
+1. Install the packages:
+
+   ```
+   npm install
+   ```
+
+2. Create `android/local.properties` with your SDK path. This file is not
+   committed, because it is different on every computer:
+
+   ```
+   sdk.dir=C:/path/to/your/Android/Sdk
+   ```
+
+3. Start an emulator in Android Studio, or connect your phone and check it
+   shows up:
+
+   ```
+   adb devices
+   ```
+
+4. Start Metro in one terminal and leave it running:
+
+   ```
+   npx react-native start
+   ```
+
+5. In a second terminal, build and install the app:
+
+   ```
+   npx react-native run-android
+   ```
+
+6. Type a display name and press **Join**. The header should say
+   **Connected to relay**.
+
+### Build an APK that runs without a cable
+
+```
+cd android
+.\gradlew.bat assembleRelease
 ```
 
-### iOS
+The APK is created at
+`android/app/build/outputs/apk/release/app-release.apk`. Copy it to the phone and
+open it to install.
 
-For iOS, remember to install CocoaPods dependencies (this only needs to be run on first clone or after updating native deps).
+### Run the relay on your own computer (optional, for testing)
 
-The first time you create a new project, run the Ruby bundler to install CocoaPods itself:
-
-```sh
-bundle install
+```
+git clone https://github.com/Sawaira-Waheed/vanish-relay
+cd vanish-relay
+npm install
+node server.js
 ```
 
-Then, and every time you update your native dependencies, run:
+Then set `RELAY_URL` to `ws://10.0.2.2:8080/ws` for the Android emulator, or to
+`ws://<your-computer-ip>:8080/ws` for a phone on the same Wi-Fi. A phone using a
+plain `ws://` address may also need `android:usesCleartextTraffic="true"` in
+`AndroidManifest.xml`. This is for development only.
 
-```sh
-bundle exec pod install
+## How to use the app
+
+1. Enter a display name and press **Join**.
+2. Type a message and press **Send**. It appears for everyone connected, with a
+   countdown starting at about 30 seconds.
+3. When the countdown reaches zero, the message is removed.
+4. With no connection, a sent message shows "Queued, waiting for connection".
+   It is sent when the connection returns, unless its 30 seconds have already
+   run out. In that case it is dropped and never sent.
+
+## How it works
+
+- **Countdown:** the relay sets `sent_at` and `expires_at`. When the app joins,
+  the relay sends `server_time`, and the app calculates how far the phone's clock
+  is from the relay's clock. The countdown uses `expires_at` corrected by that
+  difference, so a phone with a wrong clock still shows the right time left.
+- **Expiry:** a message is removed when the relay sends `expired`, or when its
+  `expires_at` passes on the phone, whichever comes first.
+- **Offline queue:** messages written without a connection wait in a queue and
+  keep their original 30-second limit from the time they were written.
+- **Duplicates:** the app keeps a set of message IDs it has already handled and
+  ignores repeats. The relay also ignores an ID it still holds.
+- **Heartbeat and reconnect:** the app sends `ping` every 15 seconds. If no
+  `pong` arrives for 30 seconds, it reconnects, waiting 1, 2, 4, then 8 seconds
+  between attempts.
+
+## Known limitations
+
+- **No phone storage yet:** messages and the offline queue are kept in memory
+  only. Nothing is written to the phone's storage, so nothing needs deleting
+  there, but a queued message is lost if the app is closed before it is sent.
+- **Screenshots and copying:** the app cannot stop someone from taking a
+  screenshot or copying the text before it vanishes.
+- **A phone that is off:** a message cannot be removed from a phone that is
+  switched off. It is only removed when the app runs again, and the app does not
+  keep messages after it closes.
+- **The relay's memory:** the relay holds each message in memory until it
+  expires. Whoever runs the relay can read that memory while the message exists.
+- **No access control:** anyone with the relay address can join the room.
+- **Free hosting:** the relay sleeps when idle and may be slow to wake.
+
+## Libraries and AI tools
+
+- React Native and its default template
+- `ws` (Node.js WebSocket library, used by the relay)
+- Claude (Anthropic) was used to help write the first version of `App.tsx` and
+  the relay `server.js`, and to help fix build errors. [Describe here which parts
+  you wrote or changed yourself.]
+
+I have read and can explain the code I submitted.
+
+## Repository layout
+
 ```
-
-For more information, please visit [CocoaPods Getting Started guide](https://guides.cocoapods.org/using/getting-started.html).
-
-```sh
-# Using npm
-npm run ios
-
-# OR using Yarn
-yarn ios
+App.tsx        the whole app: join screen, chat screen, relay connection
+index.js       React Native entry point
+android/       Android project files
+package.json   dependencies and scripts
 ```
-
-If everything is set up correctly, you should see your new app running in the Android Emulator, iOS Simulator, or your connected device.
-
-This is one way to run your app — you can also build it directly from Android Studio or Xcode.
-
-## Step 3: Modify your app
-
-Now that you have successfully run the app, let's make changes!
-
-Open `App.tsx` in your text editor of choice and make some changes. When you save, your app will automatically update and reflect these changes — this is powered by [Fast Refresh](https://reactnative.dev/docs/fast-refresh).
-
-When you want to forcefully reload, for example to reset the state of your app, you can perform a full reload:
-
-- **Android**: Press the <kbd>R</kbd> key twice or select **"Reload"** from the **Dev Menu**, accessed via <kbd>Ctrl</kbd> + <kbd>M</kbd> (Windows/Linux) or <kbd>Cmd ⌘</kbd> + <kbd>M</kbd> (macOS).
-- **iOS**: Press <kbd>R</kbd> in iOS Simulator.
-
-## Congratulations! :tada:
-
-You've successfully run and modified your React Native App. :partying_face:
-
-### Now what?
-
-- If you want to add this new React Native code to an existing application, check out the [Integration guide](https://reactnative.dev/docs/integration-with-existing-apps).
-- If you're curious to learn more about React Native, check out the [docs](https://reactnative.dev/docs/getting-started).
-
-# Troubleshooting
-
-If you're having issues getting the above steps to work, see the [Troubleshooting](https://reactnative.dev/docs/troubleshooting) page.
-
-# Learn More
-
-To learn more about React Native, take a look at the following resources:
-
-- [React Native Website](https://reactnative.dev) - learn more about React Native.
-- [Getting Started](https://reactnative.dev/docs/environment-setup) - an **overview** of React Native and how setup your environment.
-- [Learn the Basics](https://reactnative.dev/docs/getting-started) - a **guided tour** of the React Native **basics**.
-- [Blog](https://reactnative.dev/blog) - read the latest official React Native **Blog** posts.
-- [`@facebook/react-native`](https://github.com/facebook/react-native) - the Open Source; GitHub **repository** for React Native.
