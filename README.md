@@ -18,7 +18,7 @@ Author: Sawaira Waheed
 | | |
 |---|---|
 | **Relay URL** | `wss://vanish-relay-sawaira.bonto.page/ws` |
-| **Protocol** | Vanish Relay Protocol v1 (`"protocol": 1`) |
+| **Protocol** | Vanish Relay Protocol v1 (`"protocol": 1`), including the `presence` message |
 | **Protocol document** | [`PROTOCOL.md`](https://github.com/Sawaira-Waheed/vanish-relay/blob/main/PROTOCOL.md) |
 | **Relay source code** | https://github.com/Sawaira-Waheed/vanish-relay |
 
@@ -92,6 +92,15 @@ The APK is created at
 `android/app/build/outputs/apk/release/app-release.apk`. Copy it to the phone and
 open it to install.
 
+To install it on a connected phone:
+
+```
+adb install -r app/build/outputs/apk/release/app-release.apk
+```
+
+A built APK contains the code from the time it was built. After changing the
+code, build and install it again.
+
 ### Run the relay on your own computer (optional, for testing)
 
 ```
@@ -109,12 +118,12 @@ plain `ws://` address may also need `android:usesCleartextTraffic="true"` in
 ## How to use the app
 
 1. Enter a display name and press **Join**.
-2. Type a message and press **Send**. It appears for everyone connected, with a
+2. The header shows how many people are online and their names. Your own name
+   is marked "(you)". The list updates when someone joins or leaves.
+3. Type a message and press **Send**. It appears for everyone connected, with a
    countdown starting at about 30 seconds.
-3. When the countdown reaches zero, the message is removed.
-4. With no connection, a sent message shows "Queued, waiting for connection".
-   It is sent when the connection returns, unless its 30 seconds have already
-   run out. In that case it is dropped and never sent.
+4. When the countdown reaches zero, the message is removed.
+5. With no connection, a sent message shows "Queued, waiting for connection".It is sent when the connection returns, unless its 30 seconds have already run out. In that case it is dropped and never sent.
 
 ## How it works
 
@@ -131,6 +140,11 @@ plain `ws://` address may also need `android:usesCleartextTraffic="true"` in
 - **Heartbeat and reconnect:** the app sends `ping` every 15 seconds. If no
   `pong` arrives for 30 seconds, it reconnects, waiting 1, 2, 4, then 8 seconds
   between attempts.
+  - **Online members:** whenever someone joins or leaves, the relay sends every
+  app a `presence` message with the number of people online and their names.
+  The app shows the count and a chip for each name in the header, with "(you)"
+  on your own chip. It shows up to 8 names and then "+N more". When the
+  connection drops, the list is cleared until the app reconnects.
 
 ## Known limitations
 
@@ -146,14 +160,19 @@ plain `ws://` address may also need `android:usesCleartextTraffic="true"` in
   expires. Whoever runs the relay can read that memory while the message exists.
 - **No access control:** anyone with the relay address can join the room.
 - **Free hosting:** the relay sleeps when idle and may be slow to wake.
+- **Online list:** the relay only notices that someone has left when their
+  connection closes. If a phone loses its network without closing the
+  connection, its name can stay in the list for a while. Two people with the
+  same display name appear twice.
+- **Names are visible:** everyone in the room can see the display names of the
+  people who are online.
 
 ## Libraries and AI tools
 
 - React Native and its default template
 - `ws` (Node.js WebSocket library, used by the relay)
 - Claude (Anthropic) was used to help write the first version of `App.tsx` and
-  the relay `server.js`, and to help fix build errors. [Describe here which parts
-  you wrote or changed yourself.]
+  the relay `server.js`, and to help fix build errors. 
 
 I have read and can explain the code I submitted.
 
